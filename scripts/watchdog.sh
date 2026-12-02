@@ -2,9 +2,9 @@
 # Сторож: проверяет, что бот жив и канал к модели на месте.
 # Запускается таймером раз в 5 минут (deploy/system/fastboard-watchdog.timer).
 #
-# При сбое пишет в журнал и, если задан ADMIN_CHAT_ID, шлёт сообщение в Telegram.
-# Повторные сообщения об одной и той же поломке не шлются чаще раза в час —
-# иначе при долгом сбое админ получит 12 сообщений в час и перестанет их читать.
+# Failures go to the journal. Telegram goes to ALERT_CHAT_ID, or ADMIN_CHAT_ID
+# if that is empty, and the same failure is sent at most once an hour.
+# If LLM_BACKEND=vllm and vLLM answers, Ollama and the GPU tunnel are log-only.
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -13,7 +13,7 @@ STATE_DIR="$ROOT/state"
 LAST_ALERT="$STATE_DIR/watchdog-last-alert"
 ALERT_COOLDOWN=3600
 
-# .env читаем только ради токена и ADMIN_CHAT_ID
+# Token, chat ids, and model endpoints. The python scripts read the rest.
 if [ -f .env ]; then
     TELEGRAM_BOT_TOKEN=$(grep -E '^TELEGRAM_BOT_TOKEN=' .env | cut -d= -f2- | tr -d '"')
     ADMIN_CHAT_ID=$(grep -E '^ADMIN_CHAT_ID=' .env | cut -d= -f2- | tr -d '"' || true)
@@ -22,7 +22,13 @@ if [ -f .env ]; then
     VLLM_BASE_URL=$(grep -E '^VLLM_BASE_URL=' .env | cut -d= -f2- | tr -d '"' || true)
     VLLM_MODEL=$(grep -E '^VLLM_MODEL=' .env | cut -d= -f2- | tr -d '"' || true)
     VLLM_API_KEY=$(grep -E '^VLLM_API_KEY=' .env | cut -d= -f2- | tr -d '"' || true)
+    ALERT_CHAT_ID=$(grep -E '^ALERT_CHAT_ID=' .env | cut -d= -f2- | tr -d '"' || true)
+    WATCHDOG_TELEGRAM=$(grep -E '^WATCHDOG_TELEGRAM=' .env | cut -d= -f2- | tr -d '"' || true)
+    WATCHDOG_REQUIRE_OLLAMA=$(grep -E '^WATCHDOG_REQUIRE_OLLAMA=' .env | cut -d= -f2- | tr -d '"' || true)
 fi
+ALERT_CHAT_ID="${ALERT_CHAT_ID:-${ADMIN_CHAT_ID:-}}"
+WATCHDOG_TELEGRAM="${WATCHDOG_TELEGRAM:-1}"
+WATCHDOG_REQUIRE_OLLAMA="${WATCHDOG_REQUIRE_OLLAMA:-}"
 OLLAMA_URL="${OLLAMA_URL:-http://127.0.0.1:11434}"
 LLM_BACKEND="${LLM_BACKEND:-ollama}"
 VLLM_BASE_URL="${VLLM_BASE_URL:-http://127.0.0.1:8000/v1}"
@@ -34,13 +40,11 @@ VLLM_MODEL="${VLLM_MODEL:-}"
 SYSTEMCTL="${SYSTEMCTL:-systemctl}"
 
 problems=()
+notes=()
+vllm_ok=0
 
 $SYSTEMCTL is-active --quiet fastboard-bot.service \
     || problems+=("бот не запущен (fastboard-bot.service)")
-$SYSTEMCTL is-active --quiet gpu-ollama-tunnel.service \
-    || problems+=("туннель к GPU не поднят (gpu-ollama-tunnel.service)")
-curl -fsS -m 15 "$OLLAMA_URL/api/version" >/dev/null 2>&1 \
-    || problems+=("модель недоступна: $OLLAMA_URL не отвечает")
 
 if [ "$LLM_BACKEND" = "vllm" ]; then
     if [ -z "$VLLM_MODEL" ]; then
@@ -51,12 +55,35 @@ if [ "$LLM_BACKEND" = "vllm" ]; then
             curl -fsS -m 20 -H "Authorization: Bearer $VLLM_API_KEY" \
                 -H "Content-Type: application/json" --data "$vllm_payload" \
                 "$VLLM_BASE_URL/chat/completions" >/dev/null 2>&1 \
+                && vllm_ok=1 \
                 || problems+=("vLLM недоступен: $VLLM_BASE_URL")
         else
             curl -fsS -m 20 -H "Content-Type: application/json" --data "$vllm_payload" \
                 "$VLLM_BASE_URL/chat/completions" >/dev/null 2>&1 \
+                && vllm_ok=1 \
                 || problems+=("vLLM недоступен: $VLLM_BASE_URL")
         fi
+    fi
+fi
+
+# Embeddings and images still go through Ollama. While vLLM is answering,
+# a dead tunnel is journal-only. WATCHDOG_REQUIRE_OLLAMA=1 sends Telegram too.
+require_ollama=1
+if [ "$LLM_BACKEND" = "vllm" ] && [ "$vllm_ok" = "1" ] && [ "${WATCHDOG_REQUIRE_OLLAMA}" != "1" ]; then
+    require_ollama=0
+fi
+if ! $SYSTEMCTL is-active --quiet gpu-ollama-tunnel.service; then
+    if [ "$require_ollama" = "1" ]; then
+        problems+=("туннель к GPU не поднят (gpu-ollama-tunnel.service)")
+    else
+        notes+=("туннель к GPU не поднят")
+    fi
+fi
+if ! curl -fsS -m 15 "$OLLAMA_URL/api/version" >/dev/null 2>&1; then
+    if [ "$require_ollama" = "1" ]; then
+        problems+=("модель недоступна: $OLLAMA_URL не отвечает")
+    else
+        notes+=("Ollama недоступен: $OLLAMA_URL")
     fi
 fi
 
@@ -73,7 +100,11 @@ prev_restarts=$(cat "$STATE_DIR/watchdog-restarts" 2>/dev/null || true)
 # без этой проверки следующий запуск сравнил бы весь счётчик с нулём
 [[ "$prev_restarts" =~ ^[0-9]+$ ]] || prev_restarts=$restarts
 if [ "$restarts" -gt $((prev_restarts + 3)) ]; then
-    problems+=("туннель переподключался $((restarts - prev_restarts)) раз с прошлой проверки")
+    if [ "$require_ollama" = "1" ]; then
+        problems+=("туннель переподключался $((restarts - prev_restarts)) раз с прошлой проверки")
+    else
+        notes+=("туннель переподключался $((restarts - prev_restarts)) раз")
+    fi
 fi
 mkdir -p "$STATE_DIR"
 echo "$restarts" > "$STATE_DIR/watchdog-restarts"
@@ -82,8 +113,12 @@ echo "$restarts" > "$STATE_DIR/watchdog-restarts"
 free_pct=$(df --output=pcent "$ROOT" | tail -1 | tr -dc '0-9')
 [ "${free_pct:-0}" -lt 92 ] || problems+=("диск заполнен на ${free_pct}%")
 
+if [ ${#notes[@]} -gt 0 ]; then
+    echo "$(date -u +%FT%TZ) log only: $(printf '%s; ' "${notes[@]}")" >&2
+fi
+
 if [ ${#problems[@]} -eq 0 ]; then
-    echo "$(date -u +%FT%TZ) всё в порядке: бот, туннель и модель на месте"
+    echo "$(date -u +%FT%TZ) всё в порядке: бот и модель чата на месте"
     exit 0
 fi
 
@@ -92,9 +127,10 @@ echo "$(date -u +%FT%TZ) $message" >&2
 
 now=$(date +%s)
 last=$(cat "$LAST_ALERT" 2>/dev/null || echo 0)
-if [ -n "${ADMIN_CHAT_ID:-}" ] && [ $((now - last)) -ge "$ALERT_COOLDOWN" ]; then
+if [ "${WATCHDOG_TELEGRAM}" = "1" ] && [ -n "${ALERT_CHAT_ID:-}" ] \
+    && [ $((now - last)) -ge "$ALERT_COOLDOWN" ]; then
     curl -sS -m 20 "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-        -d "chat_id=${ADMIN_CHAT_ID}" --data-urlencode "text=${message}" >/dev/null \
+        -d "chat_id=${ALERT_CHAT_ID}" --data-urlencode "text=${message}" >/dev/null \
         && echo "$now" > "$LAST_ALERT"
 fi
 exit 1

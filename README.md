@@ -191,7 +191,7 @@ journalctl -u fastboard-bot -f                 # логи
 
 | Юнит | Что делает |
 |---|---|
-| `fastboard-watchdog.timer` | раз в 5 минут проверяет бота, веб-API, туннель к GPU, доступность модели и место на диске; при сбое пишет в журнал и шлёт сообщение в `ADMIN_CHAT_ID` (не чаще раза в час) |
+| `fastboard-watchdog.timer` | раз в 5 минут проверяет бота, веб-API, туннель, модель и диск; Telegram в `ALERT_CHAT_ID` (иначе `ADMIN_CHAT_ID`), не чаще раза в час. При живом vLLM Ollama и туннель только в журнале, если `WATCHDOG_REQUIRE_OLLAMA` не `1` |
 | `fastboard-backup.timer` | ежедневно в 04:30 архивирует `.env`, `vectordb/`, `state/` и манифест — то, что не восстанавливается из git; хранит последние `BACKUP_KEEP` копий |
 
 Каталог копий задаётся `BACKUP_DIR`. По умолчанию он локальный: это спасает от
