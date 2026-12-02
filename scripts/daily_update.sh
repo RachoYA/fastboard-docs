@@ -32,9 +32,6 @@ echo "=== $(date -u +%FT%TZ) старт инкрементального обн�
 python scripts/scrape_and_index.py "$@" >> "$LOG" 2>&1
 echo "=== $(date -u +%FT%TZ) индексация завершена ===" >> "$LOG"
 
-# Quality checks run after the index. A failed check does not fail the update:
-# the report stays in the log and state/eval-report.json.
-# Telegram only when EVAL_NOTIFY_ADMIN=1.
 eval_notify_enabled() {
     local flag
     flag=$(grep -E '^EVAL_NOTIFY_ADMIN=' .env 2>/dev/null | cut -d= -f2- | tr -d '"' || true)
